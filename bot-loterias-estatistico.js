@@ -5,21 +5,56 @@
 // ============================================================
 
 const { chromium } = require('playwright');
+const fs           = require('fs');
 const path         = require('path');
 const readline     = require('readline');
 const {
     gerarListaDeJogosEstrategicos,
     imprimirRankingScores,
+    calcularFaixaSoma,
+    assinaturaJogo,
+    carregarHistoricoJogos,
+    registrarJogoApostado,
 } = require('./gerador-estrategico');
+
+// ============================================================
+// ⚙️  CARREGAMENTO DO .env (sem dependências externas)
+// ============================================================
+
+function carregarEnv() {
+    const envPath = path.resolve(__dirname, '.env');
+    if (!fs.existsSync(envPath)) return;
+
+    const linhas = fs.readFileSync(envPath, 'utf-8').split(/\r?\n/);
+    for (const linha of linhas) {
+        const limpa = linha.trim();
+        if (!limpa || limpa.startsWith('#')) continue;
+
+        const sep = limpa.indexOf('=');
+        if (sep === -1) continue;
+
+        const chave = limpa.slice(0, sep).trim();
+        let valor   = limpa.slice(sep + 1).trim();
+
+        // Remove aspas simples/duplas nas extremidades, se houver
+        if ((valor.startsWith('"') && valor.endsWith('"')) || (valor.startsWith("'") && valor.endsWith("'"))) {
+            valor = valor.slice(1, -1);
+        }
+
+        if (chave && !(chave in process.env)) {
+            process.env[chave] = valor;
+        }
+    }
+}
+
+carregarEnv();
 
 // ============================================================
 // ⚙️  CONFIGURAÇÕES
 // ============================================================
 
-// CPF: lido da variável de ambiente CPF ou de .env
-// Para usar: CPF=123.456.789-00 node bot-loterias-estatistico.js
-// Ou crie um arquivo .env com: CPF=123.456.789-00  (ver .env.example)
-const CPF       = process.env.CPF || '000.000.000-00'; // <-- ou edite aqui
+// CPF: lido do arquivo .env ou da variável de ambiente CPF (veja .env.example)
+const CPF       = (process.env.CPF || '').trim();
 const STATE_DIR = path.resolve(__dirname, 'caixa_state');
 
 // ── Configuração dos jogos ─────────────────────────────────
@@ -28,21 +63,26 @@ const STATE_DIR = path.resolve(__dirname, 'caixa_state');
 //       'wheeling'  → gera TODAS combinações dos top-10 números (máxima cobertura)
 //
 // ESTRATÉGIA RECOMENDADA (custo moderado):
-//   1 jogo de 7 dezenas (ponderado)  — ~R$ 105
-//   1 jogo de 6 dezenas (ponderado)  — ~R$ 5
+//   1 jogo de 7 dezenas (ponderado)  — ~R$ 42
+//   1 jogo de 6 dezenas (ponderado)  — ~R$ 6
+//   1 jogo de 8 dezenas - ~R$ 168
+//   1 jogo de 9 dezenas - ~R$ 504
+//   1 jogo de 10 dezenas - ~R$ 1.260
 //
 // ESTRATÉGIA DE COBERTURA TOTAL (wheeling):
 //   C(10,6) = 210 jogos a R$5 ≈ R$1.050
 //   GARANTIA: se 6 dos seus top-10 saírem, você ACERTA A SENA.
 //
 const CONFIG_JOGOS = [
-    { dezenas: 7, qtd: 1, modo: 'ponderado' },  // 1 jogo de 7 dezenas
-    { dezenas: 6, qtd: 1, modo: 'ponderado' },  // 1 jogo de 6 dezenas
+    { dezenas: 7, qtd: 54, modo: 'ponderado' }, // 54 jogos de 7 dezenas (54 × R$ 42 = R$ 2.268)
+    { dezenas: 6, qtd: 5,  modo: 'ponderado' }, // 5 jogos de 6 dezenas  (5 × R$ 6  = R$ 30)
+    // Total estimado: R$ 2.298,00
     // { dezenas: 6, qtd: 10, modo: 'wheeling' }, // descomente para wheeling
 ];
 
-// Pausa a cada N jogos (limite de R$945 do site)
-const PAUSA_A_CADA = 15;
+// Valor da aposta simples (6 dezenas) e limite máximo por carrinho (em R$)
+const VALOR_APOSTA_SIMPLES = 6;
+const LIMITE_CARRINHO      = 945;
 
 // ============================================================
 // UTILIDADES
@@ -56,18 +96,88 @@ function perguntar(texto) {
     }));
 }
 
+function cpfConfigurado(cpf) {
+    return Boolean(cpf) && cpf !== '000.000.000-00';
+}
+
+function combinacao(n, k) {
+    if (k > n) return 0;
+    let res = 1;
+    for (let i = 1; i <= k; i++) {
+        res = (res * (n - i + 1)) / i;
+    }
+    return Math.round(res);
+}
+
+function calcularValorJogo(dezenas) {
+    return combinacao(dezenas, 6) * VALOR_APOSTA_SIMPLES;
+}
+
+function formatarBRL(valor) {
+    return valor.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+}
+
+function planejarCarrinhos(listaDeJogos, limite = LIMITE_CARRINHO) {
+    const carrinhos = [];
+    let atual = { jogos: 0, total: 0 };
+
+    for (const jogo of listaDeJogos) {
+        const valor = calcularValorJogo(jogo.length);
+        if (atual.jogos > 0 && atual.total + valor > limite) {
+            carrinhos.push(atual);
+            atual = { jogos: 0, total: 0 };
+        }
+        atual.jogos++;
+        atual.total += valor;
+    }
+
+    if (atual.jogos > 0) carrinhos.push(atual);
+    return carrinhos;
+}
+
 function exibirResumoJogos(listaDeJogos) {
-    const totalSoma  = listaDeJogos.reduce((acc, j) => acc + j.reduce((a, b) => a + b, 0), 0);
-    const somaMedia  = (totalSoma / listaDeJogos.length).toFixed(1);
+    const totalGeral = listaDeJogos.reduce((acc, j) => acc + calcularValorJogo(j.length), 0);
+    const carrinhos  = planejarCarrinhos(listaDeJogos);
+
     console.log(`\n📋 RESUMO DOS JOGOS GERADOS:`);
     console.log(`   Total de jogos  : ${listaDeJogos.length}`);
-    console.log(`   Soma média      : ${somaMedia} (ideal: 100–200)`);
-    listaDeJogos.forEach((j, i) => {
-        const soma   = j.reduce((a, b) => a + b, 0);
-        const pares  = j.filter(n => n % 2 === 0).length;
-        console.log(`   Jogo ${String(i + 1).padStart(2)}: [${j.join(', ')}]  soma=${soma}  par/ímpar=${pares}/${j.length - pares}`);
+    console.log(`   Valor total     : ${formatarBRL(totalGeral)}`);
+    console.log(`   Limite/carrinho : ${formatarBRL(LIMITE_CARRINHO)} (${carrinhos.length} carrinho(s) previstos)`);
+    carrinhos.forEach((c, idx) => {
+        console.log(`     • Carrinho #${idx + 1}: ${c.jogos} jogo(s) — ${formatarBRL(c.total)}`);
     });
     console.log('');
+
+    listaDeJogos.forEach((j, i) => {
+        const soma  = j.reduce((a, b) => a + b, 0);
+        const pares = j.filter(n => n % 2 === 0).length;
+        const valor = calcularValorJogo(j.length);
+        const { min, max } = calcularFaixaSoma(j.length);
+        console.log(
+            `   Jogo ${String(i + 1).padStart(2)} (${j.length} dez, ${formatarBRL(valor)}): [${j.join(', ')}]  soma=${soma} (ideal ${min}–${max})  par/ímpar=${pares}/${j.length - pares}`
+        );
+    });
+    console.log('');
+}
+
+/**
+ * Ajusta o volante para a quantidade desejada de dezenas.
+ * Clica em #limpar-volante e, se necessário, ajusta via #aumentarnumero.
+ */
+async function ajustarVolante(page, alvoDezenas) {
+    const btnLimpar = page.locator('#limpar-volante');
+    if (await btnLimpar.isVisible()) {
+        await btnLimpar.click();
+        await page.waitForTimeout(300);
+    }
+
+    if (alvoDezenas > 6) {
+        const extra = alvoDezenas - 6;
+        for (let e = 0; e < extra; e++) {
+            await page.locator('#aumentarnumero').click();
+            await page.waitForTimeout(500);
+        }
+    }
 }
 
 // ============================================================
@@ -79,15 +189,38 @@ async function iniciarBot() {
     console.log('║   🤖 BOT MEGA-SENA — Versão Estratégica       ║');
     console.log('╚══════════════════════════════════════════════╝\n');
 
+    if (!cpfConfigurado(CPF)) {
+        console.warn('⚠️  CPF não configurado no .env. Se o site pedir login, a execução será interrompida.\n');
+    }
+
     // ── Exibe ranking antes de jogar ───────────────────────
     imprimirRankingScores(10);
 
-    // ── Gera todos os jogos configurados ───────────────────
+    // ── Carrega histórico para evitar repetir jogos antigos ─
+    const historicoJogos  = carregarHistoricoJogos();
+    const jogosExistentes = new Set(
+        historicoJogos
+            .filter(item => Array.isArray(item.numeros))
+            .map(item => assinaturaJogo(item.numeros))
+    );
+    const listaExistente = historicoJogos
+        .filter(item => Array.isArray(item.numeros))
+        .map(item => [...item.numeros]);
+
+    if (jogosExistentes.size > 0) {
+        console.log(`📚 Histórico carregado: ${jogosExistentes.size} jogo(s) anterior(es) serão evitados.`);
+    }
+
+    // ── Gera todos os jogos configurados (dedup global) ────
     console.log('🎲 Gerando jogos estratégicos...');
     const listaDeJogos = [];
 
     for (const config of CONFIG_JOGOS) {
-        const jogos = gerarListaDeJogosEstrategicos(config.dezenas, config.qtd, config.modo);
+        const jogos = gerarListaDeJogosEstrategicos(config.dezenas, config.qtd, config.modo, {
+            jogosExistentes,
+            listaExistente,
+            tamanhoPool: config.tamanhoPool,
+        });
         listaDeJogos.push(...jogos);
         console.log(`   ✅ ${jogos.length}x jogo(s) de ${config.dezenas} dezenas [${config.modo}] gerados.`);
     }
@@ -96,6 +229,10 @@ async function iniciarBot() {
         console.error('❌ Nenhum jogo foi gerado. Verifique os arquivos de dados.');
         return;
     }
+
+    // Ordena do menor para o maior número de dezenas (ex.: 6 antes de 7)
+    // para evitar erro caso o volante do site não resete automaticamente de 7→6.
+    listaDeJogos.sort((a, b) => a.length - b.length);
 
     exibirResumoJogos(listaDeJogos);
 
@@ -120,6 +257,9 @@ async function iniciarBot() {
         // ── Login (se necessário) ──────────────────────────
         const btnLogin = page.locator('#btnLogin');
         if (await btnLogin.isVisible()) {
+            if (!cpfConfigurado(CPF)) {
+                throw new Error('CPF não configurado! Preencha o arquivo .env (copie de .env.example) ou defina a variável CPF.');
+            }
             await btnLogin.click();
             await page.waitForSelector('#username');
             await page.fill('#username', CPF);
@@ -137,35 +277,42 @@ async function iniciarBot() {
         console.log(`\n📋 Iniciando preenchimento de ${listaDeJogos.length} jogo(s)...\n`);
 
         // ── Preenche os jogos no volante ───────────────────
-        for (let i = 0; i < listaDeJogos.length; i++) {
+        let valorCarrinho  = 0;
+        let numeroCarrinho = 1;
 
-            // Pausa estratégica a cada PAUSA_A_CADA jogos (limite do site)
-            if (i > 0 && i % PAUSA_A_CADA === 0) {
-                console.log(`\n⚠️  PAUSA: ${PAUSA_A_CADA} jogos adicionados. Verifique o valor do carrinho antes de continuar.`);
+        for (let i = 0; i < listaDeJogos.length; i++) {
+            const jogo      = listaDeJogos[i];
+            const valorJogo = calcularValorJogo(jogo.length);
+
+            // Pausa automática ANTES de ultrapassar LIMITE_CARRINHO (R$)
+            if (valorCarrinho > 0 && valorCarrinho + valorJogo > LIMITE_CARRINHO) {
+                console.log(
+                    `\n⚠️  PAUSA ANTES DO LIMITE (Carrinho #${numeroCarrinho}): acumulado ${formatarBRL(valorCarrinho)} ` +
+                    `(próximo jogo de ${jogo.length} dez = ${formatarBRL(valorJogo)} → ultrapassaria ${formatarBRL(LIMITE_CARRINHO)}).`
+                );
+                console.log('   Finalize o pagamento deste carrinho (ou troque de dia/CPF, já que há limite diário de R$ 945,00 por CPF).');
                 let confirmacao = '';
-                while (confirmacao.toLowerCase() !== 'ok') {
-                    confirmacao = await perguntar("👉 Digite 'ok' para continuar: ");
+                while (confirmacao.trim().toLowerCase() !== 'ok') {
+                    confirmacao = await perguntar("👉 Digite 'ok' após concluir o pagamento para continuar: ");
                 }
-                console.log('🚀 Continuando...\n');
+                valorCarrinho = 0;
+                numeroCarrinho++;
+                console.log(`🚀 Iniciando Carrinho #${numeroCarrinho}...\n`);
             }
 
-            const jogo = listaDeJogos[i];
+            if (valorJogo > LIMITE_CARRINHO) {
+                console.warn(`⚠️  Atenção: este jogo (${formatarBRL(valorJogo)}) sozinho ultrapassa LIMITE_CARRINHO (${formatarBRL(LIMITE_CARRINHO)}).`);
+            }
+
             const soma  = jogo.reduce((a, b) => a + b, 0);
             const pares = jogo.filter(n => n % 2 === 0).length;
-            console.log(`🎰 Jogo ${i + 1}/${listaDeJogos.length} (${jogo.length} dezenas) | soma=${soma} | p/i=${pares}/${jogo.length - pares} | [${jogo.join(', ')}]`);
+            console.log(
+                `🎰 Jogo ${i + 1}/${listaDeJogos.length} [C#${numeroCarrinho}] (${jogo.length} dez, ${formatarBRL(valorJogo)}) | ` +
+                `soma=${soma} | p/i=${pares}/${jogo.length - pares} | [${jogo.join(', ')}]`
+            );
 
-            // Limpa o volante
-            const btnLimpar = page.locator('#limpar-volante');
-            if (await btnLimpar.isVisible()) await btnLimpar.click();
-
-            // Se o jogo tiver mais de 6 dezenas, aumenta o contador
-            if (jogo.length > 6) {
-                const extra = jogo.length - 6;
-                for (let e = 0; e < extra; e++) {
-                    await page.locator('#aumentarnumero').click();
-                    await page.waitForTimeout(500);
-                }
-            }
+            // Limpa o volante e ajusta a quantidade de dezenas
+            await ajustarVolante(page, jogo.length);
 
             // Clica em cada número do jogo
             for (const num of jogo) {
@@ -175,14 +322,27 @@ async function iniciarBot() {
 
             await page.waitForTimeout(1500);
 
-            // Adiciona ao carrinho
-            await page.getByRole('button', { name: ' Colocar no Carrinho' }).click();
-            console.log(`   ✅ Jogo ${i + 1} adicionado ao carrinho.`);
+            // Adiciona ao carrinho (regex tolera ícone/espaços no nome do botão)
+            const btnCarrinho = page.getByRole('button', { name: /colocar no carrinho/i });
+            if (!(await btnCarrinho.isEnabled())) {
+                throw new Error(
+                    `Botão "Colocar no Carrinho" desabilitado para o jogo ${i + 1} (${jogo.length} dezenas). ` +
+                    'Verifique se o volante no site está configurado para a mesma quantidade de dezenas.'
+                );
+            }
+            await btnCarrinho.click();
+            valorCarrinho += valorJogo;
+            registrarJogoApostado(jogo);
+            console.log(
+                `   ✅ Jogo ${i + 1} adicionado! Carrinho #${numeroCarrinho}: ${formatarBRL(valorCarrinho)} / ${formatarBRL(LIMITE_CARRINHO)}`
+            );
 
             await page.waitForTimeout(1000);
         }
 
-        console.log('\n🏆 Todos os jogos foram adicionados! Confira o carrinho e finalize a compra.');
+        const totalFinal = listaDeJogos.reduce((acc, j) => acc + calcularValorJogo(j.length), 0);
+        console.log(`\n🏆 Todos os ${listaDeJogos.length} jogos foram adicionados! Total estimado: ${formatarBRL(totalFinal)}.`);
+        console.log('   Confira o último carrinho e finalize o pagamento.');
 
     } catch (err) {
         console.error('❌ Erro durante a execução:', err.message);

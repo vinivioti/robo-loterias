@@ -13,6 +13,7 @@ caixa_state/
 # Dados sensíveis — NUNCA commitar
 .env
 
-# Dados gerados pelo analisador (opcionais no git)
+# Dados gerados pelo analisador/bot (opcionais no git)
 historico_recente.json
 scores.json
+jogos_apostados.json
